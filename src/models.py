@@ -1,73 +1,188 @@
-"""
-Machine learning pipelines:
-- regression_pipeline: LinearRegression with StandardScaler
-- classification_pipeline: RandomForest or LogisticRegression (multiclass supported via sklearn)
-- utilities return metrics and models for inspection
-"""
-from typing import List, Dict, Any
-import pandas as pd
 import numpy as np
+import pandas as pd
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import mean_squared_error, accuracy_score, classification_report, roc_auc_score
+from sklearn.metrics import (
+    mean_squared_error,
+    accuracy_score,
+    classification_report,
+    roc_auc_score
+)
 
-def _prepare_features(df: pd.DataFrame, numeric_features: List[str], categorical_features: List[str], ohe: OneHotEncoder = None):
-    X_num = df[numeric_features].fillna(df[numeric_features].median())
-    X_cat_raw = df[categorical_features].fillna('Unknown').astype(str)
-    if ohe is None:
-        ohe = OneHotEncoder(sparse=False, drop='first', handle_unknown='ignore')
-        X_cat = ohe.fit_transform(X_cat_raw)
-    else:
-        X_cat = ohe.transform(X_cat_raw)
-    cat_names = ohe.get_feature_names_out(categorical_features)
-    X = pd.concat([pd.DataFrame(X_num.reset_index(drop=True)), pd.DataFrame(X_cat, columns=cat_names)], axis=1)
-    return X, ohe
 
-def regression_pipeline(df: pd.DataFrame, target: str, numeric_features: List[str], categorical_features: List[str] = None, test_size: float = 0.2, random_state: int = 42) -> Dict[str, Any]:
-    if categorical_features is None:
-        categorical_features = []
-    X, ohe = _prepare_features(df, numeric_features, categorical_features)
-    y = df[target].fillna(df[target].median())
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_size, random_state=random_state)
-    scaler = StandardScaler()
-    X_train_s = scaler.fit_transform(X_train)
-    X_test_s = scaler.transform(X_test)
-    model = LinearRegression()
-    model.fit(X_train_s, y_train)
-    preds = model.predict(X_test_s)
-    rmse = mean_squared_error(y_test, preds, squared=False)
-    coef_df = pd.DataFrame({'feature': X.columns, 'coef': model.coef_}).sort_values('coef', key=lambda s: s.abs(), ascending=False)
-    return {'model': model, 'scaler': scaler, 'ohe': ohe, 'rmse': rmse, 'coef_df': coef_df, 'y_test': y_test, 'preds': preds, 'X_test': X_test}
+# ======================================================================
+# INTERNAL FEATURE PREPARATION
+# ======================================================================
 
-def classification_pipeline(df: pd.DataFrame, target: str, numeric_features: List[str], categorical_features: List[str] = None, classifier: str = 'rf', test_size: float = 0.2, random_state: int = 42) -> Dict[str, Any]:
-    if categorical_features is None:
-        categorical_features = []
-    X, ohe = _prepare_features(df, numeric_features, categorical_features)
-    y = df[target].astype(str)  # treat as string labels (works for multiclass)
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_size, random_state=random_state, stratify=y)
-    scaler = StandardScaler()
-    X_train_s = scaler.fit_transform(X_train)
-    X_test_s = scaler.transform(X_test)
-    if classifier == 'lr':
-        clf = LogisticRegression(max_iter=2000)
-    else:
-        clf = RandomForestClassifier(n_estimators=200, random_state=random_state)
-    clf.fit(X_train_s, y_train)
-    preds = clf.predict(X_test_s)
-    acc = accuracy_score(y_test, preds)
-    report = classification_report(y_test, preds, output_dict=True)
-    # If binary and has predict_proba, compute AUC
-    auc = None
+def _prepare_features(df, numeric_features, categorical_features):
+    """
+    Creates preprocessing transformer and returns transformed X + fitted encoder.
+    Compatible with older sklearn versions.
+    """
+
+    # Fix: OneHotEncoder parameter for sklearn < 1.2
+    # new sklearn:  OneHotEncoder(sparse_output=False)
+    # old sklearn:  OneHotEncoder(sparse=False)
     try:
-        if len(clf.classes_) == 2:
-            probs = clf.predict_proba(X_test_s)[:, 1]
-            auc = float(roc_auc_score((y_test == clf.classes_[1]).astype(int), probs))
-    except Exception:
+        ohe = OneHotEncoder(
+            sparse_output=False,
+            drop="first",
+            handle_unknown="ignore"
+        )
+    except TypeError:
+        # fallback for older versions
+        ohe = OneHotEncoder(
+            sparse=False,
+            drop="first",
+            handle_unknown="ignore"
+        )
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("num", "passthrough", numeric_features),
+            ("cat", ohe, categorical_features)
+        ],
+        remainder="drop"
+    )
+
+    X = preprocessor.fit_transform(df[numeric_features + categorical_features])
+    return X, preprocessor
+
+
+# ======================================================================
+# REGRESSION PIPELINE
+# ======================================================================
+
+def regression_pipeline(df, target_col, numeric_features, categorical_features):
+    """
+    Fits a linear regression model using prepared numeric+categorical features.
+    Returns RMSE, coefficients, and model.
+    """
+
+    df = df.dropna(subset=[target_col])
+    y = df[target_col]
+
+    X, preprocessor = _prepare_features(df, numeric_features, categorical_features)
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42
+    )
+
+    model = LinearRegression()
+    model.fit(X_train, y_train)
+    preds = model.predict(X_test)
+
+    # FIX: RMSE compatible with ALL sklearn versions
+    mse = mean_squared_error(y_test, preds)
+    rmse = np.sqrt(mse)
+
+    # Extract feature names
+    try:
+        # sklearn >= 1.0
+        feature_names = preprocessor.get_feature_names_out()
+    except:
+        # backward compatibility
+        num = numeric_features
+        cat = []
+
+        if hasattr(preprocessor.named_transformers_["cat"], "get_feature_names"):
+            encoded = preprocessor.named_transformers_["cat"].get_feature_names(categorical_features)
+            cat = list(encoded)
+
+        feature_names = num + cat
+
+    coef_df = pd.DataFrame({
+        "feature": feature_names,
+        "coefficient": model.coef_
+    }).sort_values(by="coefficient", key=abs, ascending=False)
+
+    return {
+        "rmse": rmse,
+        "model": model,
+        "coef_df": coef_df
+    }
+
+
+# ======================================================================
+# CLASSIFICATION PIPELINE
+# ======================================================================
+
+def classification_pipeline(
+    df,
+    target_col,
+    numeric_features,
+    categorical_features,
+    classifier="rf"
+):
+    """
+    Runs classification (RF or Logistic Regression) with feature preprocessing.
+    Returns accuracy, AUC, feature importances, and classification report.
+    """
+
+    df = df.dropna(subset=[target_col])
+    y = df[target_col]
+
+    X, preprocessor = _prepare_features(df, numeric_features, categorical_features)
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    if classifier == "rf":
+        model = RandomForestClassifier(
+            n_estimators=200,
+            random_state=42
+        )
+    else:
+        model = LogisticRegression(
+            max_iter=2000,
+            solver="lbfgs"
+        )
+
+    model.fit(X_train, y_train)
+    preds = model.predict(X_test)
+
+    accuracy = accuracy_score(y_test, preds)
+
+    # AUC (for multi-class or binary)
+    try:
+        probas = model.predict_proba(X_test)
+        auc = roc_auc_score(y_test, probas, multi_class="ovr")
+    except:
         auc = None
-    # feature importances for tree-based models
-    feat_importances = None
-    if hasattr(clf, 'feature_importances_'):
-        feat_importances = pd.DataFrame({'feature': X.columns, 'importance': clf.feature_importances_}).sort_values('importance', ascending=False)
-    return {'model': clf, 'scaler': scaler, 'ohe': ohe, 'accuracy': acc, 'auc': auc, 'report': report, 'feat_importances': feat_importances, 'y_test': y_test, 'preds': preds, 'X_test': X_test}
+
+    # Feature importances
+    if hasattr(model, "feature_importances_"):
+        importances = model.feature_importances_
+    elif hasattr(model, "coef_"):
+        importances = np.abs(model.coef_).flatten()
+    else:
+        importances = None
+
+    # Build feature importance table
+    if importances is not None:
+        try:
+            feature_names = preprocessor.get_feature_names_out()
+        except:
+            feature_names = numeric_features + categorical_features
+
+        feat_df = pd.DataFrame({
+            "feature": feature_names,
+            "importance": importances
+        }).sort_values(by="importance", ascending=False)
+    else:
+        feat_df = None
+
+    report = classification_report(y_test, preds, output_dict=True)
+
+    return {
+        "accuracy": accuracy,
+        "auc": auc,
+        "feat_importances": feat_df,
+        "report": report,
+        "model": model
+    }
